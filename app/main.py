@@ -281,6 +281,13 @@ def given_up_paths():
             "SELECT path FROM files WHERE status='failed' AND attempts>=?", (MAX_AUTO_ATTEMPTS,))}
 
 
+_settled = {}   # relpath -> file signature the user declared finished ("Settle now")
+
+
+def _signature(st):
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def pending(s, limit=None, include_held=False):
     """New files that are not uploaded yet.
 
@@ -288,6 +295,7 @@ def pending(s, limit=None, include_held=False):
     files are never uploaded. "Changed" uses the later of mtime and ctime: a copier can
     restore the photo's original date (mtime), but ctime always shows when the copy wrote it.
     With include_held, files still inside that wait are returned too, with "ready_at".
+    A file settled by the user skips the wait, unless it changed again afterwards.
     """
     done = known_paths() | given_up_paths()
     min_age = int(s["min_age_minutes"]) * 60
@@ -300,7 +308,7 @@ def pending(s, limit=None, include_held=False):
         except OSError:
             continue
         ready_ts = max(st.st_mtime, st.st_ctime) + min_age
-        held = time.time() < ready_ts
+        held = time.time() < ready_ts and _settled.get(rel) != _signature(st)
         if held and not include_held:
             continue
         out.append({"path": rel, "size": st.st_size, "mtime": st.st_mtime,
@@ -672,6 +680,59 @@ def op_pending(limit=500):
             "held": sum(1 for i in shown if i["ready_at"])}
 
 
+def _run_when_free():
+    """Start an upload run now, or right after the one in progress (unless that one is stopped)."""
+    waited = False
+    while state["running"]:
+        waited = True
+        time.sleep(1)
+    if not (waited and state["stop"]):
+        run_upload()
+
+
+def op_settle(paths=None, everything=False):
+    """Skip the "wait until unchanged" time for waiting files the user knows are complete.
+
+    Each file is looked at twice, a moment apart; one that is still being written is refused.
+    With automatic upload on, an upload starts right away.
+    """
+    if not everything and not (isinstance(paths, list) and paths):
+        raise ValueError('Give "paths" (a list of waiting files) or "all": true.')
+    s = load_settings()
+    held = [i["path"] for i in pending(s, include_held=True) if i["ready_at"]]
+    if not everything:
+        wanted = {p for p in paths if isinstance(p, str)}
+        held = [p for p in held if p in wanted]
+
+    def look():
+        out = {}
+        for rel in held:
+            try:
+                out[rel] = _signature(os.stat(os.path.join(s["source"], rel)))
+            except OSError:
+                pass
+        return out
+
+    before = look()
+    if before:
+        time.sleep(3)
+    after = look()
+    settled = [rel for rel in before if after.get(rel) == before[rel]]
+    changing = [rel for rel in before if rel in after and after[rel] != before[rel]]
+    done = known_paths()
+    for rel in [r for r in _settled if r in done]:   # forget marks of finished files
+        del _settled[rel]
+    _settled.update({rel: after[rel] for rel in settled})
+    if settled:
+        log(f"Settled by user, not waiting any longer: {settled[0] if len(settled) == 1 else f'{len(settled)} files'}")
+    if changing:
+        log(f"Not settled, still being written: {', '.join(changing[:5])}", "warn")
+    started = bool(settled and s["auto"])
+    if started:
+        threading.Thread(target=_run_when_free, daemon=True).start()
+    return {"ok": True, "settled": settled, "still_changing": changing, "upload_started": started}
+
+
 def op_files(status="uploaded", query="", limit=500, offset=0):
     """One page of the history, newest first, plus the total for paging."""
     if status not in ("uploaded", "failed", "skipped", "duplicate"):
@@ -884,6 +945,13 @@ def api_pending():
     return call(op_pending, 500)
 
 
+@app.post("/api/pending/settle")
+@auth_required
+def api_settle():
+    d = request.get_json(silent=True) or {}
+    return call(op_settle, d.get("paths"), d.get("all") is True)
+
+
 @app.get("/api/files")
 @auth_required
 def api_files():
@@ -989,6 +1057,9 @@ V1 = [
      "Current state: running or idle, progress, counts, Google connection, next run."),
     ("GET", "/api/v1/pending", lambda r: op_pending(r.args.get("limit", 500)),
      "Files waiting to be uploaded (query: limit)."),
+    ("POST", "/api/v1/pending/settle",
+     lambda r: op_settle((r.get_json(silent=True) or {}).get("paths"), (r.get_json(silent=True) or {}).get("all") is True),
+     "Skip the settling wait for finished files (body: {\"paths\": [...]} or {\"all\": true})."),
     ("GET", "/api/v1/files", lambda r: op_files(r.args.get("status", "uploaded"), r.args.get("q", ""),
                                                  r.args.get("limit", 500), r.args.get("offset", 0)),
      "Upload history, newest first (query: status=uploaded|failed|skipped|duplicate, q=search text, limit, offset; returns total)."),
@@ -1044,6 +1115,11 @@ MCP_TOOLS = [
      "ready_at are still settling (recently copied) and are uploaded by the first run after that time.",
      {"limit": {"type": "integer", "description": "Max items (default 100)"}},
      lambda a: op_pending(a.get("limit", 100))),
+    ("settle_files", "Skip the settling wait for waiting files that are completely copied, so they upload now. "
+     "Only use it when the user says the copy is finished. Files still being written are refused.",
+     {"paths": {"type": "array", "items": {"type": "string"}, "description": "Paths as shown by list_pending"},
+      "all": {"type": "boolean", "description": "Settle every waiting file"}},
+     lambda a: op_settle(a.get("paths"), a.get("all") is True)),
     ("list_history", "List files from the upload history.",
      {"status": {"type": "string", "enum": ["uploaded", "failed", "skipped", "duplicate"], "description": "Default: uploaded"},
       "query": {"type": "string", "description": "Part of the file path to search for"},

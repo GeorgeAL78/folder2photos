@@ -99,9 +99,10 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
     </div>
   </div>
   <div class="card">
-    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Waiting to upload</h2><button class="btn sec" id="pendRefresh">Refresh</button></div>
+    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Waiting to upload</h2><div class="row"><button class="btn sec hidden" id="settleAll">Settle all now</button><button class="btn sec" id="pendRefresh">Refresh</button></div></div>
     <p class="muted" id="pendNote"></p>
-    <table><thead><tr><th>File</th><th>Size</th><th>Date</th><th>Status</th></tr></thead><tbody id="pendBody"></tbody></table>
+    <p class="msg hidden" id="settleMsg"></p>
+    <table><thead><tr><th>File</th><th>Size</th><th>Date</th><th>Status</th><th></th></tr></thead><tbody id="pendBody"></tbody></table>
   </div>
 </section>
 
@@ -221,7 +222,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
     <div class="log" id="mcpCmd"></div>
     <label>Other MCP clients (JSON config)</label>
     <div class="log" id="mcpJson"></div>
-    <p class="muted">Tools: get_status, list_pending, list_history, upload_now, stop_upload, retry_failed, upload_again, skip_existing_files, get_settings, update_settings, get_log, check_google.</p>
+    <p class="muted">Tools: get_status, list_pending, settle_files, list_history, upload_now, stop_upload, retry_failed, upload_again, skip_existing_files, get_settings, update_settings, get_log, check_google.</p>
   </div>
   <div class="card">
     <h2>REST API</h2>
@@ -354,8 +355,30 @@ async function loadPending() {
   $('pendNote').textContent = notes.join(' ');
   const hm = t => new Date(t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
   $('pendBody').innerHTML = p.items.map(i => `<tr><td class="path">${esc(i.path)}</td><td>${fmtSize(i.size)}</td><td>${new Date(i.mtime*1000).toLocaleString()}</td>` +
-    `<td class="${i.ready_at ? 'muted' : ''}">${i.ready_at ? 'Settling, ready at ' + hm(i.ready_at) : 'Ready'}</td></tr>`).join('');
+    `<td class="${i.ready_at ? 'muted' : ''}">${i.ready_at ? 'Settling, ready at ' + hm(i.ready_at) : 'Ready'}</td>` +
+    `<td>${i.ready_at ? `<button class="btn sec" data-settle="${esc(i.path)}" ${settling ? 'disabled' : ''}>Settle now</button>` : ''}</td></tr>`).join('');
+  $('settleAll').classList.toggle('hidden', p.held < 2);
+  document.querySelectorAll('[data-settle]').forEach(b => b.onclick = () => settle({paths: [b.dataset.settle]}, b));
 }
+let settling = false;
+async function settle(body, btn) {
+  if (settling) return;
+  settling = true;
+  document.querySelectorAll('[data-settle]').forEach(b => b.disabled = true);
+  $('settleAll').disabled = true;
+  const label = btn.textContent; btn.textContent = 'Checking…';
+  const say = (t, ok) => { $('settleMsg').classList.remove('hidden'); flash($('settleMsg'), t, ok); };
+  try {
+    const r = await api('/api/pending/settle', body);
+    const n = r.settled.length, c = r.still_changing.length;
+    if (c) say(`${c} file(s) are still being written, so they keep waiting: ${r.still_changing.slice(0, 3).join(', ')}`, false);
+    else if (n) say(`${n} file(s) ready. ` + (r.upload_started ? 'Uploading now.' : 'Click Upload now to upload.'), true);
+    else say('Nothing to settle: the file is already ready or uploaded.', true);
+  } catch (e) { say(e.message, false); }
+  settling = false; btn.textContent = label; $('settleAll').disabled = false;
+  status(); loadPending();
+}
+$('settleAll').onclick = () => { if (confirm('Upload all waiting files without waiting? Only do this if copying is finished.')) settle({all: true}, $('settleAll')); };
 
 let hStatus = 'uploaded', hPage = 0, hTotal = 0;
 let hSize = 25;
